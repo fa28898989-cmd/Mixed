@@ -1,12 +1,15 @@
-name: Build APK
+name: Build Release APK
 
 on:
   push:
-    branches: [ main, master, New, Tree ]
+    tags: [ 'v*' ]          # e.g. git tag v2.0 && git push --tags
   workflow_dispatch:
 
+permissions:
+  contents: write           # needed to attach the APK to a GitHub Release
+
 jobs:
-  build:
+  release:
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -35,12 +38,12 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v4
 
-      - name: Build debug APK
+      - name: Build release APK
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
           chmod +x ./gradlew
           for attempt in 1 2 3; do
-            if ./gradlew assembleDebug --stacktrace --no-daemon; then
+            if ./gradlew assembleRelease --stacktrace --no-daemon; then
               exit 0
             fi
             if [ "$attempt" -lt 3 ]; then
@@ -50,7 +53,43 @@ jobs:
           done
           exit 1
 
+      # Optional: re-sign with your own keystore if these repo secrets exist:
+      #   KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD
+      # Without them, the APK keeps the signing from build.gradle.kts (debug key).
+      - name: Sign with release keystore (if provided)
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          OUT="$PROJECT_DIR/app/build/outputs/apk/release"
+          APK=$(ls "$OUT"/*.apk | head -n 1)
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            echo "No keystore secrets set; using the APK as built."
+            cp "$APK" "$OUT/MovieLink-release.apk"
+            exit 0
+          fi
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
+          echo "$KEYSTORE_BASE64" | base64 -d > release.jks
+          "$BT/zipalign" -f -p 4 "$APK" aligned.apk
+          "$BT/apksigner" sign \
+            --ks release.jks \
+            --ks-pass pass:"$KEYSTORE_PASSWORD" \
+            --ks-key-alias "$KEY_ALIAS" \
+            --key-pass pass:"$KEY_PASSWORD" \
+            --out "$OUT/MovieLink-release.apk" aligned.apk
+          "$BT/apksigner" verify --print-certs "$OUT/MovieLink-release.apk"
+          rm -f release.jks aligned.apk
+
       - uses: actions/upload-artifact@v4
         with:
-          name: MovieLink-debug-apk
-          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/*.apk
+          name: MovieLink-release-apk
+          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/release/MovieLink-release.apk
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/release/MovieLink-release.apk
+          generate_release_notes: true
